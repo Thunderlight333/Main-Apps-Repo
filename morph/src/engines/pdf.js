@@ -92,6 +92,36 @@ export async function pickPages(file, plan, password) {
   return pdfBlob(await out.save());
 }
 
+/**
+ * Build one PDF from pages of several PDFs (Organize). plan: [{ src, index, rotate? } | { blank: true }]
+ * A blank page takes the size of the page before it (A4 if it's first).
+ */
+export async function assemble(files, plan) {
+  const { PDFDocument, degrees } = await lib();
+  const out = await PDFDocument.create();
+  const copies = new Map(); // plan position -> copied page
+  for (let s = 0; s < files.length; s++) {
+    const want = plan.map((p, pos) => ({ p, pos })).filter((x) => !x.p.blank && x.p.src === s);
+    if (!want.length) continue;
+    const src = await load(files[s]);
+    const pages = await out.copyPages(src, want.map((x) => x.p.index));
+    want.forEach((x, k) => copies.set(x.pos, pages[k]));
+  }
+  plan.forEach((p, pos) => {
+    if (p.blank) {
+      const n = out.getPageCount();
+      const sz = n ? out.getPage(n - 1).getSize() : { width: 595.28, height: 841.89 };
+      out.addPage([sz.width, sz.height]);
+      return;
+    }
+    const pg = copies.get(pos);
+    if (p.rotate) pg.setRotation(degrees((pg.getRotation().angle + p.rotate) % 360));
+    out.addPage(pg);
+  });
+  if (!out.getPageCount()) throw new Error('There are no pages left');
+  return pdfBlob(await out.save());
+}
+
 export async function split(file, groups, onProgress) {
   const out = [];
   for (let i = 0; i < groups.length; i++) {

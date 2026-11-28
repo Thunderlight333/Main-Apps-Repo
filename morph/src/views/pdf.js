@@ -6,18 +6,18 @@ import { recent } from '../core/recent.js';
 import { sortable, settle, reorderChildren } from '../core/sortable.js';
 import { segmented, slider, field, toast, progressBar, feedback, modal, select } from '../core/ui.js';
 import { tasks } from '../core/tasks.js';
-import { kindOf, outName } from '../core/files.js';
+import { kindOf, outName, pickFiles } from '../core/files.js';
+import { previewFile, pdfInfo, fileThumb } from '../core/preview.js';
 import { startRun, writeBlob } from '../core/save.js';
 import { history } from '../core/history.js';
 import * as P from '../engines/pdf.js';
-import { thumbOf } from '../engines/image.js';
 import { app } from '../app.js';
 import { serverBase } from '../engines/downloader.js';
 
 const TOOLS = [
   { id: 'merge', title: 'Merge PDF', desc: 'Combine PDFs (and images) in the order you want', icon: 'merge', group: 'Organize', accept: 'pdf+image', multi: true, reorder: true },
   { id: 'split', title: 'Split PDF', desc: 'Separate pages or ranges into new PDFs', icon: 'split', group: 'Organize', accept: 'pdf' },
-  { id: 'organize', title: 'Organize pages', desc: 'Reorder, rotate and delete pages', icon: 'grid', group: 'Organize', accept: 'pdf', pages: 'organize' },
+  { id: 'organize', title: 'Organize pages', desc: 'Reorder, rotate, delete and add pages', icon: 'grid', group: 'Organize', accept: 'pdf', pages: 'organize' },
   { id: 'remove', title: 'Remove pages', desc: 'Delete the pages you don\'t need', icon: 'trash', group: 'Organize', accept: 'pdf', pages: 'select' },
   { id: 'extract', title: 'Extract pages', desc: 'Pull selected pages into a new PDF', icon: 'layers', group: 'Organize', accept: 'pdf', pages: 'select' },
   { id: 'rotate', title: 'Rotate PDF', desc: 'Rotate all or selected pages', icon: 'rotate', group: 'Organize', accept: 'pdf', pages: 'select' },
@@ -102,94 +102,206 @@ function acceptFn(kind) {
 }
 const ACCEPT_ATTR = { pdf: 'application/pdf,.pdf', image: 'image/*,.heic,.heif', 'pdf+image': 'application/pdf,.pdf,image/*,.heic', text: '.txt,.md,.csv,.json,.html,.xml,.log,text/*' };
 
+const LIVE = new Set(['watermark', 'numbers', 'crop']);
+const SPLIT_COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#0ea5e9', '#a855f7', '#ec4899', '#14b8a6'];
+
 function toolPage(t, incoming) {
   let files = [], working = false;
   const opts = {};
-  const listHost = h('div.pdf-files');
-  const rows = new Map(); // File -> row element (rows are reused so reordering doesn't rebuild them)
-  const tools = t.reorder ? orderTools({ onSort: (kind) => { files = sortItems(files, kind); reorderChildren(listHost, files.map((f) => rows.get(f))); renumber(); }, hint: t.id === 'merge' ? 'Drag to set the page order' : 'Drag to set the page order' }) : null;
-  if (t.reorder) sortable(listHost, { items: '.pdf-file', handle: '.pf-grip', onSort: (from, to) => { const [x] = files.splice(from, 1); files.splice(to, 0, x); renumber(); } });
+  const usesPages = !!(t.pages || t.canvas || t.id === 'split');
+  const multiDoc = t.id === 'organize'; // Organize can take pages from several PDFs
+  const filesHost = h('div.pdf-files-host');
+  const cards = new Map(); // File -> card element (reused so reordering doesn't rebuild them)
+  const cardGrid = h('div.fcard-grid');
+  const addTile = h('button.fc-add', { type: 'button', onclick: () => pickMore() }, h('span.fc-add-ic', icon('plus', 22)), h('strong', 'Add more'), h('small', t.accept === 'image' ? 'Photos' : t.accept === 'pdf+image' ? 'PDFs or photos' : t.accept === 'text' ? 'Text files' : 'PDFs'));
+  const tools = t.reorder ? orderTools({ onSort: (kind) => { files = sortItems(files, kind); reorderChildren(cardGrid, files.map((f) => cards.get(f))); cardGrid.append(addTile); renumber(); }, hint: t.id === 'compare' ? 'Drag: old version first' : 'Drag the cards to set the order' }) : null;
+  if (t.reorder) sortable(cardGrid, { items: '.fcard', onSort: (from, to) => { const [x] = files.splice(from, 1); files.splice(to, 0, x); renumber(); live?.setFile(files[0]); } });
   const optsHost = h('div.opts');
   const pagesHost = h('div.pages-host');
+  const liveHost = h('div.live-host');
   const resultHost = h('div.pdf-results');
+  const summary = h('div.go-sum');
   const progress = progressBar(); progress.hidden = true;
   const goBtn = h('button.btn.primary.lg', { onclick: go }, icon('bolt', 18), t.title);
   const back = h('a.btn.ghost.sm', { href: '#/pdf' }, icon('back', 16), 'All PDF tools');
   const accepts = acceptFn(t.accept);
-  let pageGrid = null, canvasEd = null;
+  let pageGrid = null, canvasEd = null, live = null;
 
-  const dz = dropZone({ title: t.multi ? 'Add files' : 'Choose a file', compact: true, multiple: !!t.multi, accept: ACCEPT_ATTR[t.accept], onFiles: add });
+  const pickMore = async () => { const f = await pickFiles({ accept: ACCEPT_ATTR[t.accept], multiple: !!t.multi || multiDoc }); if (f.length) add(f); };
   const urlInput = h('input.input', { type: 'url', placeholder: 'https://example.com/article', inputmode: 'url', onkeydown: (e) => e.key === 'Enter' && go() });
   const landing = t.url
     ? h('div.landing', h('div.card.url-card',
       h('label.field', h('span.field-label', 'Web page link'), h('div.inline', urlInput, goBtn)),
       h('p.hint', icon('info', 14), ' Needs internet and the Morph server on a PC with Chrome or Edge. Pages that need a login may not work.'),
       progress, resultHost))
-    : h('div.landing', dropZone({ title: `Drop ${t.accept === 'image' ? 'images' : t.accept === 'text' ? 'text files' : t.multi ? 'PDFs' : 'a PDF'} here`, multiple: !!t.multi, accept: ACCEPT_ATTR[t.accept], onFiles: add }));
+    : h('div.landing', dropZone({ title: `Drop ${t.accept === 'image' ? 'images' : t.accept === 'text' ? 'text files' : t.multi || multiDoc ? 'PDFs' : 'a PDF'} here`, multiple: !!t.multi || multiDoc, accept: ACCEPT_ATTR[t.accept], onFiles: add }));
   const work = h('div.tool-body.has-files',
-    h('div.tool-main', dz, h('div.q-wrap', tools, listHost), pagesHost),
-    h('div.tool-side', optsHost, t.url ? null : h('div.card.go-card', progress, goBtn, resultHost)));
+    h('div.tool-main', filesHost, liveHost, pagesHost),
+    h('div.tool-side', optsHost, t.url ? null : h('div.card.go-card', summary, progress, goBtn, resultHost)));
   work.hidden = true;
   const el = h('div', h('div.crumbs', back), pageHeader(t.title, t.desc, t.icon), landing, work);
 
   async function add(newFiles) {
     const ok = newFiles.filter(accepts);
     if (!ok.length) { toast('Those files are not supported in this tool', 'error'); return; }
-    files = t.multi ? files.concat(ok) : [ok[0]];
+    if (multiDoc && pageGrid && files.length) {
+      // Organize: more PDFs add their pages to the end.
+      for (const f of ok) { files.push(f); await pageGrid.addSource(f); }
+      renderFiles(); updateSummary();
+      return;
+    }
+    files = t.multi ? files.concat(ok) : multiDoc ? ok : [ok[0]];
     landing.hidden = true; work.hidden = false;
     resultHost.replaceChildren();
-    renderList(); renderOpts();
-    if (t.pages || t.canvas) await loadPages();
+    renderFiles(); renderOpts();
+    if (LIVE.has(t.id)) { if (!live) { live = livePreview(t.id, () => opts); liveHost.replaceChildren(live.el); } live.setFile(files[0]); }
+    if (usesPages) await loadPages();
   }
-  function row(f) {
-    if (rows.has(f)) return rows.get(f);
+
+  // ---- Files: big preview cards (most tools) or a compact bar (page tools, where the pages are the preview) ----
+  function card(f) {
+    if (cards.has(f)) return cards.get(f);
     const k = kindOf(f);
-    const thumb = h('span.pf-ic', icon(k === 'pdf' ? 'pdf' : k === 'image' ? 'image' : 'file', 18));
-    if (k === 'image') thumbOf(f, 96).then((url) => { if (url) thumb.replaceChildren(h('img', { src: url, alt: '', decoding: 'async' })); thumb.classList.add('has-img'); }).catch(() => {});
-    const el = settle(h('div.pdf-file',
-      t.reorder ? h('button.pf-grip', { type: 'button', 'aria-label': `Move ${f.name}. Use the arrow keys to change its position.`, title: 'Drag to reorder' }, icon('drag', 18)) : null,
-      t.reorder ? h('span.pf-num') : null,
-      thumb,
-      h('span.pf-name', { title: f.name }, f.name), h('span.pf-size', fmtBytes(f.size)),
-      h('button.icon-btn.sm', { 'aria-label': 'Remove', onclick: () => { files.splice(files.indexOf(f), 1); rows.delete(f); el.remove(); if (!files.length) reset(); else renumber(); } }, icon('x', 16))));
-    rows.set(f, el);
+    const img = h('div.fc-img', h('span.fc-ph', icon(k === 'pdf' ? 'pdf' : k === 'image' ? 'image' : 'text', 30)));
+    const pagesBadge = h('span.fc-pages');
+    const setImg = (url) => { if (!url) return; const im = h('img', { src: url, alt: '', decoding: 'async', draggable: false }); im.onload = () => img.classList.add('loaded'); img.replaceChildren(im); };
+    if (k === 'pdf') pdfInfo(f, 360).then((inf) => { setImg(inf.url); if (inf.pages) pagesBadge.textContent = `${inf.pages} page${inf.pages > 1 ? 's' : ''}`; if (inf.locked) pagesBadge.replaceChildren(icon('lock', 12), 'Locked'); });
+    else if (k === 'image') fileThumb(f, 360).then(setImg);
+    else f.slice(0, 600).text().then((s) => img.replaceChildren(h('div.fc-text', s))).catch(() => {});
+    const el = settle(h('div.fcard', { tabIndex: t.reorder ? 0 : undefined, 'aria-label': t.reorder ? `${f.name}. Drag, or use the arrow keys, to move it.` : undefined },
+      h('div.fc-thumb', { title: 'Preview', onclick: () => previewFile(files, files.indexOf(f)) },
+        img, pagesBadge,
+        h('span.fc-num'),
+        h('span.fc-eye', icon('eye', 18), 'Preview')),
+      h('div.fc-foot', h('span.fc-name', { title: f.name }, f.name), h('span.fc-size', fmtBytes(f.size))),
+      h('button.fc-del', { type: 'button', 'aria-label': `Remove ${f.name}`, title: 'Remove', onclick: () => removeFile(f) }, icon('x', 14))));
+    cards.set(f, el);
     return el;
   }
-  function renderList() {
-    listHost.replaceChildren(...files.map(row));
+  function bar(f) {
+    const k = kindOf(f);
+    const thumb = h('span.pf-ic', icon(k === 'pdf' ? 'pdf' : 'file', 18));
+    const sub = h('span.pf-size', fmtBytes(f.size));
+    if (k === 'pdf') pdfInfo(f, 120).then((inf) => { if (inf.url) { thumb.replaceChildren(h('img', { src: inf.url, alt: '' })); thumb.classList.add('has-img'); } if (inf.pages) sub.textContent = `${fmtBytes(f.size)} · ${inf.pages} page${inf.pages > 1 ? 's' : ''}`; });
+    return h('div.pdf-file.file-bar',
+      thumb,
+      h('div.pf-text', h('span.pf-name', { title: f.name }, f.name), sub),
+      h('button.btn.ghost.sm', { type: 'button', onclick: () => previewFile(files, files.indexOf(f)) }, icon('eye', 16), h('span.hide-xs', 'Preview')),
+      multiDoc ? null : h('button.btn.ghost.sm', { type: 'button', onclick: pickMore }, icon('swap', 16), h('span.hide-xs', 'Change')),
+      h('button.icon-btn.sm', { 'aria-label': `Remove ${f.name}`, title: 'Remove', onclick: () => removeFile(f) }, icon('x', 16)));
+  }
+  function removeFile(f) {
+    const i = files.indexOf(f); if (i < 0) return;
+    files.splice(i, 1);
+    const c = cards.get(f); cards.delete(f);
+    if (!files.length) { reset(); return; }
+    if (multiDoc && pageGrid) { pageGrid.removeSource(i); renderFiles(); updateSummary(); return; }
+    if (c) { c.classList.add('leaving'); setTimeout(() => c.remove(), 180); }
+    renumber(); renderOpts();
+    if (live) live.setFile(files[0]);
+  }
+  function renderFiles() {
+    if (usesPages) {
+      filesHost.replaceChildren(...[h('div.file-bars', files.map(bar)), multiDoc ? h('div.btn-row.org-add', h('button.btn.ghost.sm', { type: 'button', onclick: pickMore }, icon('filePlus', 16), 'Add another PDF')) : null].filter(Boolean));
+      return;
+    }
+    cardGrid.replaceChildren(...files.map(card), ...(t.multi ? [addTile] : []));
+    filesHost.replaceChildren(h('div.q-wrap', tools, cardGrid));
     renumber();
   }
   function renumber() {
     const w = String(files.length).length;
-    files.forEach((f, i) => { const n = rows.get(f)?.querySelector('.pf-num'); if (n) n.textContent = String(i + 1).padStart(w, '0'); });
-    listHost.classList.toggle('can-sort', !!t.reorder && files.length > 1);
+    files.forEach((f, i) => {
+      const n = cards.get(f)?.querySelector('.fc-num');
+      if (n) n.textContent = t.id === 'compare' ? (i === 0 ? 'Old' : i === 1 ? 'New' : 'Extra') : String(i + 1).padStart(w, '0');
+    });
+    cardGrid.classList.toggle('can-sort', !!t.reorder && files.length > 1);
+    cardGrid.classList.toggle('numbered', (!!t.reorder && files.length > 1) || t.id === 'compare');
     tools?.update(files);
+    updateSummary();
   }
-  function reset() { files = []; rows.clear(); landing.hidden = false; work.hidden = true; pagesHost.replaceChildren(); pageGrid?.destroy(); canvasEd?.destroy(); }
+  function updateSummary() {
+    if (!files.length) { summary.replaceChildren(); return; }
+    const total = files.reduce((a, f) => a + f.size, 0);
+    const pages = pageGrid?.count?.();
+    summary.replaceChildren(
+      h('span.gs-ic', icon(t.icon, 18)),
+      h('div.gs-text', h('strong', files.length > 1 ? `${files.length} files` : files[0].name), h('small', [fmtBytes(total), pages ? `${pages} page${pages > 1 ? 's' : ''}` : null].filter(Boolean).join(' · '))));
+  }
+  function reset() {
+    files = []; cards.clear(); landing.hidden = false; work.hidden = true;
+    pagesHost.replaceChildren(); filesHost.replaceChildren(); liveHost.replaceChildren();
+    pageGrid?.destroy(); canvasEd?.destroy(); live?.destroy(); pageGrid = canvasEd = live = null;
+  }
 
   async function loadPages() {
-    pageGrid?.destroy(); canvasEd?.destroy();
+    pageGrid?.destroy(); canvasEd?.destroy(); pageGrid = canvasEd = null;
     pagesHost.replaceChildren(h('div.loading-row', h('span.spinner'), 'Reading pages…'));
-    let doc;
-    try { doc = await P.openView(files[0]); } catch (e) {
-      pagesHost.replaceChildren(emptyState('lock', e.needsPassword ? 'This PDF is password protected' : 'Could not open this PDF', e.needsPassword ? 'Unlock it first with the Unlock PDF tool.' : friendly(e)));
-      return;
+    if (t.canvas) {
+      let doc;
+      try { doc = await P.openView(files[0]); } catch (e) { pagesHost.replaceChildren(openError(e)); return; }
+      canvasEd = canvasEditor(doc, t.canvas); pagesHost.replaceChildren(canvasEd.el);
+      renderOpts(); return;
     }
-    if (t.pages) { pageGrid = pageGridView(doc, t.pages, () => renderOpts()); pagesHost.replaceChildren(pageGrid.el); }
-    else { canvasEd = canvasEditor(doc, t.canvas); pagesHost.replaceChildren(canvasEd.el); }
-    renderOpts();
+    const mode = t.id === 'split' ? 'split' : t.pages;
+    try { pageGrid = await pageGridView(files, mode, t.id, () => { if (t.id === 'split') syncSplit(); renderOpts(); updateSummary(); }); } catch (e) { pagesHost.replaceChildren(openError(e)); return; }
+    pagesHost.replaceChildren(pageGrid.el);
+    if (t.id === 'split') syncSplit();
+    if (t.id === 'rotate') pageGrid.previewRotate(opts.deg || 90);
+    renderOpts(); updateSummary();
+  }
+  const openError = (e) => emptyState('lock', e.needsPassword ? 'This PDF is password protected' : 'Could not open this PDF', e.needsPassword ? 'Unlock it first with the Unlock PDF tool.' : friendly(e));
+
+  // Split: work out the output files from the chosen mode, and colour the pages to match.
+  function splitGroups() {
+    const count = pageGrid?.count() || 0;
+    if (!count) return [];
+    const mode = opts.mode || 'every';
+    if (mode === 'ranges') return P.parseRanges(opts.ranges ?? '1-2, 3-', count);
+    if (mode === 'fixed') { const n = opts.n || 2; const g = []; for (let i = 0; i < count; i += n) g.push(Array.from({ length: Math.min(n, count - i) }, (_, k) => i + k)); return g; }
+    if (mode === 'cuts') { const cuts = pageGrid.cuts(); const g = []; let cur = []; for (let i = 0; i < count; i++) { cur.push(i); if (cuts.has(i) || i === count - 1) { g.push(cur); cur = []; } } return g; }
+    return Array.from({ length: count }, (_, i) => [i]);
+  }
+  function syncSplit() {
+    if (!pageGrid || t.id !== 'split') return;
+    pageGrid.setSplit(splitGroups(), (opts.mode || 'every') === 'cuts');
+    paintSplitInfo();
+  }
+  const splitInfo = h('div.split-info');
+  function paintSplitInfo() {
+    if (!pageGrid) { splitInfo.replaceChildren(); return; }
+    const g = splitGroups();
+    const lbl = (x) => (x.length === 1 ? `${x[0] + 1}` : `${x[0] + 1}–${x.at(-1) + 1}`);
+    splitInfo.replaceChildren(
+      h('div.si-head', icon('split', 16), h('strong', g.length ? `Makes ${g.length} PDF${g.length > 1 ? 's' : ''}` : 'No pages chosen yet')),
+      g.length ? h('div.si-chips', g.slice(0, 24).map((x, i) => h('span.si-chip', { style: { '--gc': SPLIT_COLORS[i % SPLIT_COLORS.length] } }, `PDF ${i + 1}: p. ${lbl(x)}`)), g.length > 24 ? h('span.muted.small', `+${g.length - 24} more`) : null) : null);
   }
 
   function renderOpts() {
     const rows = [];
-    const set = (k, v) => { opts[k] = v; };
+    const set = (k, v) => {
+      opts[k] = v;
+      live?.update();
+      if (t.id === 'split') syncSplit();
+      if (t.id === 'rotate' && k === 'deg') pageGrid?.previewRotate(v);
+    };
     const def = (k, v) => { if (!(k in opts)) opts[k] = v; return opts[k]; };
     switch (t.id) {
-      case 'split':
-        rows.push(field('Split mode', segmented([{ value: 'every', label: 'Every page' }, { value: 'ranges', label: 'Custom ranges' }, { value: 'fixed', label: 'Every N pages' }], def('mode', 'every'), (v) => { set('mode', v); renderOpts(); }, { small: true })));
-        if (opts.mode === 'ranges') rows.push(field('Ranges', h('input.input', { value: def('ranges', '1-2, 3-'), placeholder: 'e.g. 1-3, 5, 8-', oninput: (e) => set('ranges', e.target.value) }), 'Each range becomes one PDF'));
-        if (opts.mode === 'fixed') rows.push(field('Pages per file', h('input.input', { type: 'number', min: 1, value: def('n', 2), oninput: (e) => set('n', Math.max(1, +e.target.value)) })));
+      case 'split': {
+        const mode = def('mode', 'every');
+        rows.push(field('How to split', h('div.mode-cards', [
+          ['every', 'grid', 'Every page', 'One PDF per page'],
+          ['cuts', 'scissors', 'Pick cuts', 'Tap ✂ between pages'],
+          ['ranges', 'listNum', 'Page ranges', 'e.g. 1-3, 5, 8-'],
+          ['fixed', 'layers', 'Every N pages', 'Equal parts'],
+        ].map(([v, ic, l, d]) => h('button.mode-card', { type: 'button', 'aria-pressed': mode === v, onclick: () => { set('mode', v); renderOpts(); } }, h('span.mc-ic', icon(ic, 18)), h('strong', l), h('small', d))))));
+        if (mode === 'ranges') rows.push(field('Ranges', h('input.input', { value: def('ranges', '1-2, 3-'), placeholder: 'e.g. 1-3, 5, 8-', oninput: (e) => { set('ranges', e.target.value); paintSplitInfo(); } }), 'Each range becomes one PDF. The page view shows the result as you type.'));
+        if (mode === 'fixed') rows.push(field('Pages per file', h('input.input', { type: 'number', min: 1, value: def('n', 2), oninput: (e) => { set('n', Math.max(1, +e.target.value || 1)); paintSplitInfo(); } })));
+        if (mode === 'cuts' && pageGrid) rows.push(h('div.btn-row', h('button.btn.ghost.sm', { type: 'button', onclick: () => { pageGrid.cuts().clear(); syncSplit(); renderOpts(); } }, icon('x', 14), 'Clear cuts')));
+        rows.push(splitInfo);
+        paintSplitInfo();
         break;
+      }
       case 'compress':
         rows.push(field('Compression level', h('div.level-list', [
           ['extreme', 'Extreme', 'Smallest file, lower quality'], ['recommended', 'Recommended', 'Good quality, good compression'], ['light', 'Less', 'High quality, less compression'], ['lossless', 'Lossless', 'Keeps text selectable; smaller savings'],
@@ -221,14 +333,19 @@ function toolPage(t, incoming) {
         for (const s of ['top', 'right', 'bottom', 'left']) rows.push(field(`${s[0].toUpperCase() + s.slice(1)} margin`, slider({ min: 0, max: 40, step: 0.5, value: def(s, 5), format: (v) => `${v}%`, onInput: (v) => set(s, v) })));
         break;
       case 'rotate':
-        rows.push(field('Rotate', segmented([{ value: 90, label: '90° right' }, { value: 180, label: '180°' }, { value: 270, label: '90° left' }], def('deg', 90), (v) => set('deg', v), { small: true }), pageGrid ? `${pageGrid.selected().length ? pageGrid.selected().length + ' selected pages' : 'All pages'} (tap pages to select)` : ''));
+        rows.push(field('Direction', segmented([{ value: 270, label: 'Left', icon: 'back' }, { value: 180, label: '180°' }, { value: 90, label: 'Right', icon: 'chevron' }], def('deg', 90), (v) => set('deg', v)), pageGrid ? `${pageGrid.selected().length ? pageGrid.selected().length + ' selected page(s)' : 'All pages'}. Tap pages to rotate only some. The pages show the result.` : ''));
         break;
       case 'remove': case 'extract':
-        rows.push(h('p.hint', pageGrid ? `${pageGrid.selected().length} page(s) selected. Tap pages to select.` : 'Tap pages to select.'));
-        if (pageGrid) rows.push(h('div.btn-row', h('button.btn.ghost.sm', { onclick: () => pageGrid.selectAll(true) }, 'Select all'), h('button.btn.ghost.sm', { onclick: () => pageGrid.selectAll(false) }, 'Clear')));
+        if (pageGrid) {
+          const n = pageGrid.selected().length, all = pageGrid.count();
+          rows.push(h('div.stat-row',
+            h('div.stat', h('strong', String(n)), h('small', t.id === 'remove' ? 'to remove' : 'to extract')),
+            h('div.stat', h('strong', String(t.id === 'remove' ? all - n : n)), h('small', 'pages in the new PDF'))));
+        }
+        rows.push(h('p.hint', 'Tap pages to select them (Shift+click picks a range). Use ⤢ on a page to see it larger.'));
         break;
       case 'organize':
-        rows.push(h('p.hint', 'Drag pages to reorder. Use the buttons on each page to rotate or delete it.'));
+        rows.push(h('p.hint', 'Drag pages to reorder them. Hover or tap a page for rotate, delete and a larger view. Add more PDFs or blank pages to combine them here.'));
         break;
       case 'protect':
         rows.push(field('Password', h('input.input', { type: 'password', autocomplete: 'new-password', oninput: (e) => set('pw', e.target.value) })));
@@ -281,6 +398,7 @@ function toolPage(t, incoming) {
     if (t.id === 'protect' && (!opts.pw || opts.pw !== opts.pw2)) { toast(opts.pw ? 'Passwords don\'t match' : 'Enter a password', 'error'); return; }
     if (t.id === 'unlock' && !opts.pw) { toast('Enter the password', 'error'); return; }
     if ((t.id === 'remove' || t.id === 'extract') && !pageGrid?.selected().length) { toast('Select at least one page', 'error'); return; }
+    if (usesPages && !t.canvas && !pageGrid) { toast('The pages are still loading', 'error'); return; }
     if (t.id === 'compare' && files.length !== 2) { toast('Add exactly 2 PDFs to compare', 'error'); return; }
     if (t.id === 'redact' && !canvasEd?.overlays().length) { toast('Draw a box or find text to black out first', 'error'); return; }
     if (t.id === 'webpdf') {
@@ -304,17 +422,13 @@ function toolPage(t, incoming) {
         case 'merge': await save('merged.pdf', await P.merge(files, onP)); break;
         case 'img2pdf': await save(firstName, await P.imagesToPdf(files, { pageSize: opts.pageSize, orientation: opts.orientation, margin: opts.margin }, onP)); break;
         case 'split': {
-          const count = await P.pageCount(f0);
-          let groups;
-          if (opts.mode === 'ranges') groups = P.parseRanges(opts.ranges || '', count);
-          else if (opts.mode === 'fixed') { groups = []; for (let i = 0; i < count; i += opts.n || 2) groups.push(Array.from({ length: Math.min(opts.n || 2, count - i) }, (_, k) => i + k)); }
-          else groups = Array.from({ length: count }, (_, i) => [i]);
+          const groups = splitGroups();
           if (!groups.length) throw new Error('No valid page ranges');
           const blobs = await P.split(f0, groups, onP);
           for (let i = 0; i < blobs.length; i++) await save(outFor(groups[i].length === 1 ? `page-${groups[i][0] + 1}` : `pages-${groups[i][0] + 1}-${groups[i].at(-1) + 1}`), blobs[i]);
           break;
         }
-        case 'organize': await save(outFor('organized'), await P.pickPages(f0, pageGrid.plan())); break;
+        case 'organize': await save(outFor('organized'), await P.assemble(files, pageGrid.plan())); break;
         case 'remove': { const sel = new Set(pageGrid.selected()); const keep = pageGrid.allIndices().filter((i) => !sel.has(i)); if (!keep.length) throw new Error('You can\'t remove every page'); await save(outFor('removed'), await P.pickPages(f0, keep.map((index) => ({ index })))); break; }
         case 'extract': await save(outFor('extract'), await P.pickPages(f0, pageGrid.selected().map((index) => ({ index })))); break;
         case 'rotate': { const sel = pageGrid?.selected(); await save(outFor('rotated'), await P.rotate(f0, opts.deg || 90, sel?.length ? sel : null)); break; }
@@ -396,61 +510,248 @@ function toolPage(t, incoming) {
 
   if (incoming?.length) add(incoming);
   return {
-    el, accept: (f) => { add(f); }, destroy: () => { pageGrid?.destroy(); canvasEd?.destroy(); },
+    el, accept: (f) => { add(f); }, destroy: () => { pageGrid?.destroy(); canvasEd?.destroy(); live?.destroy(); },
     get busy() { return working; },
     get dirty() { return files.length > 0; },
   };
 }
 
-/** Page thumbnails. mode: 'select' | 'organize' */
-function pageGridView(doc, mode, onChange) {
-  const pages = Array.from({ length: doc.numPages }, (_, i) => ({ index: i, rotate: 0, selected: false }));
-  const el = h('div.page-grid', { 'data-own-drop': '' });
-  const thumbs = new Map();
+/**
+ * Page thumbnails that work like iLovePDF's page view.
+ * mode: 'select' (remove / extract / rotate), 'organize' (drag, rotate, delete, add PDFs and blank pages), 'split' (coloured groups + cut points).
+ */
+async function pageGridView(srcFiles, mode, variant, onChange) {
+  const sources = []; // { file, doc, color }
+  const pages = []; // { s (source), index, rotate, selected, blank }
+  let original = [];
+  let groupOf = null, cutMode = false, rotPreview = 0, lastClick = -1;
+  const cuts = new Set();
+  const SRC_COLORS = ['#6366f1', '#f59e0b', '#10b981', '#ef4444', '#0ea5e9', '#a855f7'];
+  const el = h('div.page-grid', { 'data-variant': variant, 'data-mode': mode });
+  const info = h('span.pgt-info');
+  const sizeKey = 'morph.pgsize';
+  let size = 'm'; try { size = localStorage.getItem(sizeKey) || 'm'; } catch { /* */ }
+  const sizeSeg = segmented([{ value: 's', label: 'S', title: 'Small pages' }, { value: 'm', label: 'M', title: 'Medium pages' }, { value: 'l', label: 'L', title: 'Large pages' }], size, (v) => { size = v; wrap.dataset.size = v; try { localStorage.setItem(sizeKey, v); } catch { /* */ } }, { small: true });
+  const chip = (label, ic, fn, title) => h('button.chip.sm', { type: 'button', title: title || label, onclick: fn }, ic ? icon(ic, 14) : null, label);
+  const modeTools = mode === 'select'
+    ? [chip('All', 'check', () => selectWhere(() => true)), chip('Odd', null, () => selectWhere((p, i) => i % 2 === 0), 'Select pages 1, 3, 5…'), chip('Even', null, () => selectWhere((p, i) => i % 2 === 1), 'Select pages 2, 4, 6…'), chip('None', 'x', () => selectWhere(() => false))]
+    : mode === 'organize'
+      ? [chip('Blank page', 'filePlus', () => { pages.push({ blank: true, rotate: 0 }); render(); onChange(); el.lastElementChild?.scrollIntoView({ block: 'nearest', behavior: 'smooth' }); }, 'Add an empty page at the end'),
+        chip('Reverse', 'swap', () => { pages.reverse(); render(); onChange(); }), chip('Reset', 'history', () => { pages.splice(0, pages.length, ...original.map((p) => ({ ...p, rotate: 0 }))); render(); onChange(); }, 'Undo all changes')]
+      : [];
+  const toolbar = h('div.pg-toolbar', h('div.pgt-left', info, ...modeTools), h('div.pgt-right', h('span.pgt-label', 'Size'), sizeSeg));
+  const wrap = h('div.pg-wrap', { 'data-size': size }, toolbar, el);
+  const thumbs = new Map(); // source -> Map(index -> canvas)
+
   const io = new IntersectionObserver((ents) => ents.forEach(async (en) => {
     if (!en.isIntersecting) return;
     io.unobserve(en.target);
-    const i = +en.target.dataset.page;
-    if (thumbs.has(i)) return;
-    thumbs.set(i, null);
+    const p = en.target._page; if (!p || p.blank) return;
+    const m = thumbs.get(p.s); if (!m || m.has(p.index)) return;
+    m.set(p.index, null);
     try {
-      const c = await P.renderPage(doc, i + 1, { maxSide: 260 });
+      const c = await P.renderPage(p.s.doc, p.index + 1, { maxSide: 340 });
       c.className = 'pg-canvas';
-      thumbs.set(i, c);
-      en.target.isConnected ? en.target.querySelector('.pg-img').replaceChildren(c) : el.querySelector(`.pg[data-page="${i}"] .pg-img`)?.replaceChildren(c);
-    } catch { thumbs.delete(i); }
-  }), { rootMargin: '300px' });
+      m.set(p.index, c);
+      // The card may have been rebuilt meanwhile: find the current one.
+      const card = [...el.children].find((x) => x._page?.s === p.s && x._page.index === p.index && !x.querySelector('.pg-canvas'));
+      card?.querySelector('.pg-img')?.replaceChildren(c);
+    } catch { m.delete(p.index); }
+  }), { rootMargin: '400px' });
 
+  async function addSource(file) {
+    const doc = await P.openView(file);
+    const s = { file, doc, color: SRC_COLORS[sources.length % SRC_COLORS.length] };
+    sources.push(s); thumbs.set(s, new Map());
+    const add = Array.from({ length: doc.numPages }, (_, i) => ({ s, index: i, rotate: 0, selected: false }));
+    pages.push(...add); original.push(...add.map((p) => ({ ...p })));
+    if (el.isConnected) { render(); onChange(); }
+  }
+  function removeSource(i) {
+    const s = sources[i]; if (!s) return;
+    sources.splice(i, 1); thumbs.delete(s); P.closeView(s.doc);
+    const keep = (p) => p.blank || p.s !== s;
+    pages.splice(0, pages.length, ...pages.filter(keep)); original = original.filter(keep);
+    sources.forEach((x, k) => (x.color = SRC_COLORS[k % SRC_COLORS.length]));
+    render(); onChange();
+  }
+
+  function selectWhere(fn) {
+    pages.forEach((p, i) => (p.selected = fn(p, i)));
+    paintSel(); onChange();
+  }
+  function paintSel() {
+    [...el.children].forEach((c) => c.setAttribute('aria-pressed', !!c._page?.selected));
+    applyRot();
+    updateInfo();
+  }
+  function applyRot() {
+    const anySel = pages.some((p) => p.selected);
+    [...el.children].forEach((c) => {
+      const p = c._page; if (!p) return;
+      const r = p.rotate + (variant === 'rotate' && (!anySel || p.selected) ? rotPreview : 0);
+      c.querySelector('.pg-img').style.transform = r ? `rotate(${r}deg)${r % 180 ? ' scale(.74)' : ''}` : '';
+    });
+  }
+  function updateInfo() {
+    const n = pages.length, sel = pages.filter((p) => p.selected).length;
+    info.replaceChildren(...[h('strong', `${n} page${n === 1 ? '' : 's'}`),
+      mode === 'select' && sel ? h('span.pgt-sel', `${sel} selected`) : null,
+      mode === 'split' && groupOf ? h('span.pgt-sel', `→ ${new Set(groupOf.filter((g) => g >= 0)).size} PDF${new Set(groupOf.filter((g) => g >= 0)).size === 1 ? '' : 's'}`) : null].filter(Boolean));
+  }
+
+  function cardFor(p, pos) {
+    const isSel = mode === 'select';
+    const canvas = p.blank ? null : thumbs.get(p.s)?.get(p.index);
+    const label = p.blank ? 'Blank' : String(p.index + 1);
+    const actions = h('div.pg-actions',
+      p.blank ? null : h('button.pg-act', { type: 'button', 'aria-label': `View page ${label} larger`, title: 'View larger', onclick: (e) => { e.stopPropagation(); previewFile(p.s.file, 0, { page: p.index + 1 }); } }, icon('expand', 14)),
+      mode === 'organize' ? h('button.pg-act', { type: 'button', 'aria-label': `Rotate page ${label}`, title: 'Rotate', onclick: (e) => { e.stopPropagation(); p.rotate = (p.rotate + 90) % 360; applyRot(); } }, icon('rotate', 14)) : null,
+      mode === 'organize' ? h('button.pg-act.danger', { type: 'button', 'aria-label': `Delete page ${label}`, title: 'Delete page', onclick: (e) => { e.stopPropagation(); pages.splice(pages.indexOf(p), 1); card.classList.add('leaving'); setTimeout(() => { render(); onChange(); }, 160); } }, icon('trash', 14)) : null);
+    const card = h('div.pg', {
+      tabIndex: 0,
+      'aria-label': mode === 'organize' ? `Page ${label}. Drag, or use the arrow keys, to move it.` : isSel ? `Page ${label}` : undefined,
+      'aria-pressed': isSel ? !!p.selected : undefined,
+      onclick: (e) => {
+        if (e.target.closest('button')) return;
+        if (isSel) {
+          const i = pages.indexOf(p);
+          if (e.shiftKey && lastClick >= 0) { const [a, b] = [Math.min(lastClick, i), Math.max(lastClick, i)]; for (let k = a; k <= b; k++) pages[k].selected = true; }
+          else p.selected = !p.selected;
+          lastClick = i; paintSel(); onChange();
+        } else if (!p.blank && mode !== 'organize') previewFile(p.s.file, 0, { page: p.index + 1 });
+      },
+      ondblclick: () => { if (mode === 'organize' && !p.blank) previewFile(p.s.file, 0, { page: p.index + 1 }); },
+      onkeydown: (e) => { if (isSel && (e.key === ' ' || e.key === 'Enter') && e.target === card) { e.preventDefault(); card.click(); } },
+    },
+    h('div.pg-img', p.blank ? h('div.pg-blank') : canvas || h('span.spinner')),
+    actions,
+    mode === 'organize' && sources.length > 1 && !p.blank ? h('span.pg-src', { style: { background: p.s.color }, title: p.s.file.name }) : null,
+    h('div.pg-foot', h('span.pg-num', label), isSel ? h('span.pg-check', icon(variant === 'remove' ? 'trash' : 'check', 12)) : null));
+    card._page = p;
+    if (mode === 'split' && pos < pages.length - 1) {
+      card.append(h('button.pg-cut', { type: 'button', 'aria-label': `Cut after page ${label}`, title: 'Split here', 'aria-pressed': cuts.has(pos), onclick: (e) => { e.stopPropagation(); cuts.has(pos) ? cuts.delete(pos) : cuts.add(pos); onChange('cuts'); } }, icon('scissors', 14)));
+    }
+    return card;
+  }
   function render() {
     io.disconnect();
-    el.replaceChildren(...pages.map((p, pos) => {
-      const card = h('div.pg', { 'data-page': p.index, tabIndex: mode === 'organize' ? 0 : undefined, 'aria-label': mode === 'organize' ? `Page ${p.index + 1}. Drag, or use the arrow keys, to move it.` : undefined, 'aria-pressed': p.selected, onclick: (e) => {
-        if (mode !== 'select' || e.target.closest('button')) return;
-        p.selected = !p.selected; card.setAttribute('aria-pressed', p.selected); onChange();
-      } },
-      h('div.pg-img', { style: { transform: `rotate(${p.rotate}deg)` } }, thumbs.get(p.index) || h('span.spinner')),
-      h('div.pg-foot', h('span', String(p.index + 1)),
-        mode === 'organize' ? h('span.pg-tools',
-          h('button.icon-btn.xs', { 'aria-label': 'Rotate page', onclick: () => { p.rotate = (p.rotate + 90) % 360; card.querySelector('.pg-img').style.transform = `rotate(${p.rotate}deg)`; } }, icon('rotate', 14)),
-          h('button.icon-btn.xs', { 'aria-label': 'Delete page', onclick: () => { pages.splice(pages.indexOf(p), 1); render(); } }, icon('trash', 14))) : h('span.pg-check', icon('check', 14))));
-      // keep already-rendered canvas
-      return card;
-    }));
-    el.querySelectorAll('.pg').forEach((c) => { if (!thumbs.get(+c.dataset.page)) { thumbs.delete(+c.dataset.page); io.observe(c); } });
+    el.replaceChildren(...pages.map(cardFor));
+    [...el.children].forEach((c) => { if (!c.querySelector('.pg-canvas') && !c._page.blank) io.observe(c); });
+    paintSplit(); applyRot(); updateInfo();
   }
+  function paintSplit() {
+    if (mode !== 'split' || !groupOf) return;
+    el.classList.toggle('cut-mode', cutMode);
+    [...el.children].forEach((c, i) => {
+      const g = groupOf[i];
+      c.classList.toggle('excluded', g < 0);
+      c.style.setProperty('--gc', g >= 0 ? SPLIT_COLORS[g % SPLIT_COLORS.length] : 'transparent');
+      const first = g >= 0 && (i === 0 || groupOf[i - 1] !== g);
+      c.querySelector('.pg-group')?.remove();
+      if (first) c.prepend(h('span.pg-group', `PDF ${g + 1}`));
+      c.querySelector('.pg-cut')?.setAttribute('aria-pressed', cuts.has(i));
+    });
+    updateInfo();
+  }
+
   if (mode === 'organize') {
     el.classList.add('can-sort');
-    sortable(el, { items: '.pg', onSort: (from, to) => { const [x] = pages.splice(from, 1); pages.splice(to, 0, x); } });
+    sortable(el, { items: '.pg', onSort: (from, to) => { const [x] = pages.splice(from, 1); pages.splice(to, 0, x); onChange(); } });
   }
+  for (const f of srcFiles) await addSource(f);
   render();
   return {
-    el,
+    el: wrap,
+    count: () => pages.length,
     selected: () => pages.filter((p) => p.selected).map((p) => p.index),
     allIndices: () => pages.map((p) => p.index),
-    plan: () => pages.map((p) => ({ index: p.index, rotate: p.rotate })),
-    selectAll: (v) => { pages.forEach((p) => (p.selected = v)); el.querySelectorAll('.pg').forEach((c) => c.setAttribute('aria-pressed', v)); onChange(); },
-    destroy: () => { io.disconnect(); P.closeView(doc); },
+    plan: () => pages.map((p) => (p.blank ? { blank: true } : { src: sources.indexOf(p.s), index: p.index, rotate: p.rotate })),
+    selectAll: (v) => selectWhere(() => v),
+    cuts: () => cuts,
+    setSplit(groups, cm) {
+      cutMode = cm;
+      groupOf = pages.map(() => -1);
+      groups.forEach((g, gi) => g.forEach((i) => { if (groupOf[i] === -1) groupOf[i] = gi; }));
+      paintSplit();
+    },
+    previewRotate(deg) { rotPreview = deg === 270 ? -90 : deg; applyRot(); },
+    addSource: async (f) => { await addSource(f); },
+    removeSource,
+    destroy: () => { io.disconnect(); sources.forEach((s) => P.closeView(s.doc)); },
   };
+}
+
+/** Live preview of a page for Watermark, Page numbers and Crop: redraws as the options change. */
+function livePreview(kind, getOpts) {
+  const canvas = h('canvas.lp-canvas');
+  const pageLbl = h('span.lp-page');
+  const prevB = h('button.icon-btn.sm', { type: 'button', 'aria-label': 'Previous page', onclick: () => goPage(page - 1) }, icon('back', 16));
+  const nextB = h('button.icon-btn.sm', { type: 'button', 'aria-label': 'Next page', onclick: () => goPage(page + 1) }, icon('chevron', 16));
+  const stage = h('div.lp-stage', h('div.lp-paper', canvas));
+  const el = h('div.card.live-card',
+    h('div.lp-head', h('span.lp-title', icon('eye', 16), 'Live preview'), h('div.lp-nav', prevB, pageLbl, nextB)),
+    stage);
+  let file = null, doc = null, page = 1, base = null, ptW = 1, total = 1, token = 0;
+  async function setFile(f) {
+    if (f === file) return;
+    file = f; page = 1;
+    if (doc) { P.closeView(doc); doc = null; }
+    if (!f || kindOf(f) !== 'pdf') { el.hidden = true; return; }
+    el.hidden = false;
+    try { doc = await P.openView(f); total = doc.numPages; await goPage(1); } catch { el.hidden = true; }
+  }
+  async function goPage(n) {
+    if (!doc || n < 1 || n > total) return;
+    page = n; const my = ++token;
+    pageLbl.textContent = `Page ${n} of ${total}`;
+    prevB.disabled = n === 1; nextB.disabled = n === total;
+    const pg = await doc.getPage(n);
+    ptW = pg.getViewport({ scale: 1 }).width;
+    const c = await P.renderPage(doc, n, { maxSide: Math.round(760 * Math.min(2, devicePixelRatio || 1)) });
+    if (my !== token) return;
+    base = c; update();
+  }
+  function update() {
+    if (!base) return;
+    const o = getOpts();
+    canvas.width = base.width; canvas.height = base.height;
+    const ctx = canvas.getContext('2d');
+    ctx.drawImage(base, 0, 0);
+    const k = base.width / ptW; // canvas pixels per PDF point
+    const W = base.width, H = base.height;
+    if (kind === 'watermark') {
+      const text = o.text ?? 'CONFIDENTIAL', size = (o.size || 48) * k, rot = ((o.rotation ?? 45) * Math.PI) / 180;
+      ctx.save();
+      ctx.globalAlpha = o.opacity ?? 0.2; ctx.fillStyle = o.color || '#e11d48';
+      ctx.font = `bold ${size}px Helvetica, Arial, sans-serif`; ctx.textAlign = 'center'; ctx.textBaseline = 'middle';
+      const tw = ctx.measureText(text).width || size;
+      const draw = (x, y) => { ctx.save(); ctx.translate(x, y); ctx.rotate(-rot); ctx.fillText(text, 0, 0); ctx.restore(); };
+      if ((o.mode || 'center') === 'tile') { for (let y = size; y < H + tw; y += tw * 0.9) for (let x = 0; x < W + tw; x += tw * 1.2) draw(x, H - y); }
+      else draw(W / 2, H / 2);
+      ctx.restore();
+    } else if (kind === 'numbers') {
+      const size = (o.size || 11) * k, margin = 24 * k;
+      const fmt = o.format || '{n}', start = o.start || 1;
+      const txt = fmt.replace('{n}', page - 1 + start).replace('{total}', total + start - 1);
+      const [v, hz] = (o.position || 'bottom-center').split('-');
+      ctx.font = `${size}px Helvetica, Arial, sans-serif`; ctx.fillStyle = '#333'; ctx.textBaseline = 'alphabetic';
+      const tw = ctx.measureText(txt).width;
+      const x = hz === 'left' ? margin : hz === 'right' ? W - margin - tw : (W - tw) / 2;
+      const y = v === 'top' ? margin + size * 0.8 : H - margin;
+      ctx.fillText(txt, x, y);
+      // Highlight where it goes
+      ctx.strokeStyle = 'rgba(99,102,241,.9)'; ctx.lineWidth = Math.max(1, k); ctx.setLineDash([4 * k, 3 * k]);
+      ctx.strokeRect(x - 4 * k, y - size - 2 * k, tw + 8 * k, size + 6 * k);
+    } else if (kind === 'crop') {
+      const t = (o.top ?? 5) / 100 * H, r = (o.right ?? 5) / 100 * W, b = (o.bottom ?? 5) / 100 * H, l = (o.left ?? 5) / 100 * W;
+      ctx.fillStyle = 'rgba(10,12,20,.55)';
+      ctx.fillRect(0, 0, W, t); ctx.fillRect(0, H - b, W, b); ctx.fillRect(0, t, l, H - t - b); ctx.fillRect(W - r, t, r, H - t - b);
+      ctx.strokeStyle = '#6366f1'; ctx.lineWidth = Math.max(2, 1.5 * k); ctx.setLineDash([]);
+      ctx.strokeRect(l, t, W - l - r, H - t - b);
+    }
+  }
+  return { el, setFile, update, destroy: () => { token++; if (doc) P.closeView(doc); } };
 }
 
 /** Single-page canvas with draggable overlays (signatures or text). */

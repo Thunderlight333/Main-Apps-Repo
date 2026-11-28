@@ -41,6 +41,16 @@ Vite + vanilla JS ES modules, with no UI framework. Entry is `src/main.js`, the 
 - **Recipes** `views/recipes.js` (route `recipes/<id>`): steps = File[] → File[] (`runStep`). Built-ins + your own (localStorage `morph.recipes.v1`), drag to reorder, "Save as my recipe". The "Make ready for…" step uses `fitFile()` exported from `views/ready.js`.
 - **First-time guide** `core/onboard.js`: 3 slides on Home only, once (`morph.onboarded`). Back closes it. Tests must set `localStorage['morph.onboarded']='1'` (addInitScript) or the guide covers Home.
 
+## Previews (28 Nov)
+- `core/preview.js`: `previewFile(files, index, { page })` opens a full-screen viewer (photos with zoom, video, audio, every PDF page rendered lazily with zoom, text). Arrow keys / buttons / swipe move between files; Back/Esc closes (it's a `modal`). `pdfInfo(file, max)` = first-page thumbnail + page count (cached per File); `fileThumb(file)` for any kind.
+- Every queue item thumbnail (`createQueue`: Convert, Compress, Ready, Photo) is a button that opens the viewer; PDFs get first-page thumbnails and page counts; every result has a Preview (eye) button. Recipes' file list too.
+- PDF tools (`views/pdf.js`): most tools show **file cards** (big first-page previews, page count, drag to reorder whole cards, "Add more" tile). Page tools (Split, Organize, Remove, Extract, Rotate) show a compact file bar and open the **page view automatically** (`pageGridView(files, mode, variant, onChange)`: toolbar with S/M/L size, select All/Odd/Even/None, Shift-click ranges, ⤢ larger view per page).
+  - Split: mode cards (Every page / Pick cuts / Page ranges / Every N); pages are coloured per output PDF ("PDF 1"…), ✂ buttons between pages in Pick cuts; `splitGroups()` drives both the view and the output.
+  - Organize: several PDFs (`P.assemble(files, plan)`), blank pages, Reverse, Reset; coloured dot per source PDF.
+  - Remove marks chosen pages red; Rotate shows the rotation on the pages live.
+  - Watermark / Page numbers / Crop: `livePreview()` redraws a page as options change (page arrows).
+- Options panel restyled (CSS only + mode cards/stats): switches instead of checkboxes, full-width segmented controls, radio-dot level cards, page-shaped position picker, summary at the top of the go card.
+
 ## Section colours
 - `app.js` sets `<html data-section="<route id>">`. CSS maps it to `--sec` (Home/Convert/Recipes/Settings = accent, Compress & Ready = green, Editor = amber, PDF & Scan = red, Downloader = blue, Photo & Links = teal) with `--sec-ink`/`--sec-soft`. The active tab, active side link, page-header icon and tool-card icons use these.
 

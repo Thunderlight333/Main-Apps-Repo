@@ -1,5 +1,6 @@
 // Recipes: chain several steps (resize → PDF → compress…) and run them on your files with one tap.
 // Ready-made recipes + your own (saved on this device). Everything runs on this device.
+import { previewFile, fileThumb } from '../core/preview.js';
 import { h, fmtBytes, baseName, extOf } from '../core/dom.js';
 import { icon } from '../core/icons.js';
 import { pageHeader, dropZone, resultActions, localBadge, friendly, toFile } from '../core/components.js';
@@ -151,9 +152,15 @@ export default function recipesView({ sub, files }) {
       if (f.length && !items.length) toast('Add videos, photos, audio or PDFs', 'error');
       renderFiles(); resultHost.replaceChildren();
     }
+    function thumbFor(f) {
+      const el = h('button.pf-ic', { type: 'button', title: 'Preview', 'aria-label': `Preview ${f.name}`, onclick: () => previewFile(items, items.indexOf(f)) }, icon(KIND_ICON[kindOf(f)] || 'file', 18));
+      fileThumb(f, 96).then((u) => { if (u) { el.replaceChildren(h('img', { src: u, alt: '' })); el.classList.add('has-img'); } });
+      return el;
+    }
     function renderFiles() {
       filesHost.replaceChildren(...items.map((f, i) => h('div.pdf-file',
-        h('span.pf-ic', icon(KIND_ICON[kindOf(f)] || 'file', 18)), h('span.pf-name', { title: f.name }, f.name), h('span.pf-size', fmtBytes(f.size)),
+        thumbFor(f), h('span.pf-name', { title: f.name }, f.name), h('span.pf-size', fmtBytes(f.size)),
+        h('button.icon-btn.sm', { type: 'button', 'aria-label': `Preview ${f.name}`, title: 'Preview', onclick: () => previewFile(items, i) }, icon('eye', 16)),
         h('button.icon-btn.sm', { type: 'button', 'aria-label': `Remove ${f.name}`, onclick: () => { items.splice(i, 1); renderFiles(); } }, icon('x', 16)))));
       goBtn.disabled = !items.length || !r.steps.length;
       goBtn.replaceChildren(icon('bolt', 18), items.length ? `Run on ${items.length} file${items.length > 1 ? 's' : ''}` : 'Run recipe');

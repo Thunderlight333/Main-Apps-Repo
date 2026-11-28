@@ -14,6 +14,7 @@ import { sortable, settle, reorderChildren, SORTS } from './sortable.js';
 import { tasks } from './tasks.js';
 import { recent } from './recent.js';
 import { modal } from './ui.js';
+import { previewFile, pdfInfo, canPreview } from './preview.js';
 
 export function pageHeader(title, sub, iconName, extra) {
   return h('header.page-head',
@@ -91,7 +92,10 @@ export function createQueue({ accept = () => true, onChange, local = true } = {}
 
   function itemEl(it) {
     const pb = progressBar();
-    const thumb = h('div.q-thumb', icon(KIND_ICON[it.kind], 22));
+    const thumb = h('button.q-thumb', {
+      type: 'button', title: canPreview(it.file) ? 'Preview' : it.file.name, 'aria-label': `Preview ${it.file.name}`,
+      onclick: () => canPreview(it.file) && previewFile(items.map((x) => x.file), items.indexOf(it)),
+    }, icon(KIND_ICON[it.kind], 22));
     const meta = h('div.q-meta', h('span.q-name', { title: it.file.name }, it.file.name), h('span.q-sub', fmtBytes(it.file.size)));
     const status = h('div.q-status');
     const actions = h('div.q-actions');
@@ -117,6 +121,11 @@ export function createQueue({ accept = () => true, onChange, local = true } = {}
     let url = null;
     if (it.kind === 'image') url = await thumbOf(it.file, 120);
     else if (it.kind === 'video') url = await videoThumb(it.file, 0.1, 160);
+    else if (it.kind === 'pdf') {
+      const inf = await pdfInfo(it.file, 160);
+      url = inf.url;
+      if (inf.pages && it.dom) it.dom.meta.querySelector('.q-sub').textContent = `${fmtBytes(it.file.size)} · ${inf.pages} page${inf.pages > 1 ? 's' : ''}`;
+    }
     if (url && it.dom) {
       const img = h('img', { src: url, alt: '', decoding: 'async' });
       img.onload = () => it.dom.thumb.classList.add('has-img');
@@ -293,6 +302,7 @@ export function resultActions(results) {
   } else {
     btns.push(h('button.btn.primary.sm', { onclick: () => saveAll(results, r.name.replace(/[-_ ]?\d*\.[^.]+$/, '') + '.zip') }, icon('download', 16), 'Save all'));
   }
+  btns.push(h('button.icon-btn.sm', { 'aria-label': 'Preview result', title: 'Preview', onclick: () => previewFile(results.map((x) => toFile(x))) }, icon('eye', 16)));
   if (navigator.canShare && results.length === 1) btns.push(h('button.icon-btn.sm', { 'aria-label': 'Share', title: 'Share', onclick: () => shareResult(r) }, icon('link', 16)));
   btns.push(h('button.icon-btn.sm', { 'aria-label': 'More actions', title: 'Use result in another tool', onclick: (e) => app.openActions(results.map((x) => toFile(x)), e.currentTarget) }, icon('sparkle', 16)));
   return btns;
